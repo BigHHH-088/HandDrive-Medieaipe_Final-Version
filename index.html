@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Driving Simulator - Hand Tracking Game</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #333;
+        }
+        .container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+        #gameCanvas, #webcam {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+        #webcam {
+            transform: scaleX(-1);
+            opacity: 0.2;
+            /* Use object-fit: cover to fill the screen without distortion */
+            object-fit: cover;
+        }
+        #gameCanvas {
+            z-index: 10;
+            background-color: transparent;
+            cursor: pointer;
+        }
+        .ui-overlay {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            right: 10px;
+            color: white;
+            font-family: monospace;
+            font-size: 20px;
+            z-index: 100;
+            display: flex;
+            justify-content: space-between;
+        }
+        #debug-console {
+            background-color: rgba(0, 0, 0, 0.6);
+            padding: 8px;
+            border-radius: 5px;
+        }
+        #score-display {
+            background-color: rgba(0, 0, 0, 0.6);
+            padding: 8px;
+            border-radius: 5px;
+        }
+        #loading-message {
+            position: absolute;
+            color: white;
+            font-family: sans-serif;
+            font-size: 1.5em;
+            z-index: 110;
+            background-color: rgba(0,0,0,0.7);
+            padding: 20px;
+            border-radius: 10px;
+        }
+    </style>
+<link rel="stylesheet" href="/index.css">
+</head>
+<body>
+    <div id="loading-message">Loading AI Model... Please Allow Camera</div>
+    <div class="ui-overlay">
+        <div id="debug-console">Initializing...</div>
+        <div id="score-display">Score: 0</div>
+    </div>
+    <div class="container">
+        <video id="webcam" playsinline></video>
+        <canvas id="gameCanvas"></canvas>
+    </div>
+
+    <script type="module">
+        const debugConsole = document.getElementById('debug-console');
+        const loadingMessage = document.getElementById('loading-message');
+        const scoreDisplay = document.getElementById('score-display');
+
+        try {
+            const videoElement = document.getElementById('webcam');
+            const canvasElement = document.getElementById('gameCanvas');
+            const canvasCtx = canvasElement.getContext('2d');
+
+            // --- Game Configuration ---
+            const CAR_WIDTH = 50;
+            const CAR_HEIGHT = 80;
+            const CAR_COLOR = '#007BFF';
+            const ROAD_COLOR = '#555';
+            const LINE_COLOR = '#FFF';
+            const ROAD_SPEED = 8;
+            const OBSTACLE_COLOR = '#FF0000';
+            const OBSTACLE_WIDTH = 60;
+            const OBSTACLE_HEIGHT = 30;
+
+            // --- Game State ---
+            let car, roadLines, obstacles;
+            let score, isGameOver, obstacleSpeed, gameFrame, nextSpawnFrame;
+            let restartButton = {};
+
+            function resetGame() {
+                score = 0;
+                isGameOver = false;
+                obstacleSpeed = 6;
+                gameFrame = 0;
+                obstacles = [];
+                nextSpawnFrame = 100;
+                initializeGame();
+            }
+
+            // Function to handle canvas resizing and re-initializing game elements
+            function resizeCanvas() {
+                // Set the canvas drawing buffer size to match the window size
+                canvasElement.width = window.innerWidth;
+                canvasElement.height = window.innerHeight;
+                // Re-initialize game elements to fit the new screen size
+                initializeGame();
+            }
+
+            function initializeGame() {
+                car = {
+                    x: canvasElement.width / 2, // Center the car horizontally
+                    y: canvasElement.height - CAR_HEIGHT - 20,
+                    width: CAR_WIDTH,
+                    height: CAR_HEIGHT,
+                    color: CAR_COLOR,
+                };
+                roadLines = [];
+                const numLines = 10;
+                for (let i = 0; i < numLines; i++) {
+                    roadLines.push({
+                        y: (canvasElement.height / numLines) * i,
+                        width: 10,
+                        height: 40
+                    });
+                }
+            }
+
+            function updateGame(results) {
+                if (isGameOver) return;
+
+                gameFrame++;
+                score++;
+                scoreDisplay.innerText = `Score: ${score}`;
+
+                if (score > 0 && score % 500 === 0) {
+                    obstacleSpeed += 0.5;
+                }
+
+                handleObstacleSpawning();
+                updateObstacles();
+                updateRoad();
+                handleSteering(results);
+                checkCollisions();
+            }
+            
+            function handleSteering(results) {
+                 // Make road width responsive (40% of canvas width)
+                 const roadWidth = canvasElement.width * 0.4;
+                 const roadEdgeLeft = (canvasElement.width - roadWidth) / 2;
+                 const roadEdgeRight = roadEdgeLeft + roadWidth;
+
+                 if (results.multiHandLandmarks && results.multiHandedness && results.multiHandLandmarks.length === 2) {
+                    debugConsole.innerText = "Status: Two Hands Detected";
+                    const isFirstHandLeft = results.multiHandedness[0].label === 'Left';
+                    const leftHand = results.multiHandLandmarks[isFirstHandLeft ? 0 : 1];
+                    const rightHand = results.multiHandLandmarks[isFirstHandLeft ? 1 : 0];
+                    const leftWrist = leftHand[0];
+                    const rightWrist = rightHand[0];
+                    const tilt = leftWrist.y - rightWrist.y;
+
+                    const STEERING_SENSITIVITY = 2.0;
+                    const roadCenterX = canvasElement.width / 2;
+                    const targetX = roadCenterX - (tilt * roadWidth * STEERING_SENSITIVITY);
+
+                    const LERP_FACTOR = 0.1;
+                    car.x += (targetX - car.x) * LERP_FACTOR;
+                } else {
+                    debugConsole.innerText = "Status: Waiting for two hands...";
+                    const roadCenterX = canvasElement.width / 2;
+                    car.x += (roadCenterX - car.x) * 0.05;
+                }
+                 car.x = Math.max(roadEdgeLeft + car.width / 2, Math.min(car.x, roadEdgeRight - car.width / 2));
+            }
+
+            function handleObstacleSpawning() {
+                if (gameFrame > nextSpawnFrame) {
+                    const roadWidth = canvasElement.width * 0.4;
+                    const roadX = (canvasElement.width - roadWidth) / 2;
+                    const spawnX = roadX + Math.random() * (roadWidth - OBSTACLE_WIDTH);
+
+                    obstacles.push({
+                        x: spawnX + OBSTACLE_WIDTH / 2,
+                        y: -OBSTACLE_HEIGHT,
+                        width: OBSTACLE_WIDTH,
+                        height: OBSTACLE_HEIGHT
+                    });
+
+                    nextSpawnFrame = gameFrame + Math.floor(Math.random() * 60 + 40);
+                }
+            }
+            
+            function updateObstacles() {
+                obstacles.forEach(obstacle => obstacle.y += obstacleSpeed);
+                obstacles = obstacles.filter(obstacle => obstacle.y < canvasElement.height);
+            }
+
+            function updateRoad() {
+                 roadLines.forEach(line => {
+                    line.y += ROAD_SPEED;
+                    if (line.y > canvasElement.height) {
+                        line.y = -line.height;
+                    }
+                });
+            }
+
+            function checkCollision(rect1, rect2) {
+                const rect1Left = rect1.x - rect1.width / 2;
+                const rect1Right = rect1.x + rect1.width / 2;
+                const rect1Top = rect1.y;
+                const rect1Bottom = rect1.y + rect1.height;
+                const rect2Left = rect2.x - rect2.width / 2;
+                const rect2Right = rect2.x + rect2.width / 2;
+                const rect2Top = rect2.y;
+                const rect2Bottom = rect2.y + rect2.height;
+                return rect1Left < rect2Right && rect1Right > rect2Left &&
+                       rect1Top < rect2Bottom && rect1Bottom > rect2Top;
+            }
+
+            function checkCollisions() {
+                for(const obstacle of obstacles) {
+                    if(checkCollision(car, obstacle)) {
+                        isGameOver = true;
+                        break;
+                    }
+                }
+            }
+
+            function draw(results) {
+                canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+                drawGame();
+                drawObstacles();
+
+                if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                     for (const landmarks of results.multiHandLandmarks) {
+                        window.drawLandmarks(canvasCtx, landmarks, {color: '#00FF00', lineWidth: 2});
+                    }
+                    if (results.multiHandLandmarks.length === 2) {
+                         const isFirstHandLeft = results.multiHandedness[0].label === 'Left';
+                         const leftWrist = results.multiHandLandmarks[isFirstHandLeft ? 0 : 1][0];
+                         const rightWrist = results.multiHandLandmarks[isFirstHandLeft ? 1 : 0][0];
+                         canvasCtx.beginPath();
+                         canvasCtx.moveTo(leftWrist.x * canvasElement.width, leftWrist.y * canvasElement.height);
+                         canvasCtx.lineTo(rightWrist.x * canvasElement.width, rightWrist.y * canvasElement.height);
+                         canvasCtx.strokeStyle = '#FFFFFF';
+                         canvasCtx.lineWidth = 4;
+                         canvasCtx.stroke();
+                    }
+                }
+
+                if (isGameOver) {
+                    drawGameOverScreen();
+                }
+            }
+
+            function drawGame() {
+                const roadWidth = canvasElement.width * 0.4;
+                const roadX = (canvasElement.width - roadWidth) / 2;
+                canvasCtx.fillStyle = ROAD_COLOR;
+                canvasCtx.fillRect(roadX, 0, roadWidth, canvasElement.height);
+
+                const leftLineX = roadX + roadWidth * 0.25;
+                const rightLineX = roadX + roadWidth * 0.75;
+                canvasCtx.fillStyle = LINE_COLOR;
+                roadLines.forEach(line => {
+                    canvasCtx.fillRect(leftLineX - line.width / 2, line.y, line.width, line.height);
+                    canvasCtx.fillRect(rightLineX - line.width / 2, line.y, line.width, line.height);
+                });
+                
+                canvasCtx.fillStyle = car.color;
+                canvasCtx.fillRect(car.x - car.width / 2, car.y, car.width, car.height);
+            }
+
+            function drawObstacles() {
+                canvasCtx.fillStyle = OBSTACLE_COLOR;
+                obstacles.forEach(obstacle => {
+                    canvasCtx.fillRect(obstacle.x - obstacle.width / 2, obstacle.y, obstacle.width, obstacle.height);
+                });
+            }
+
+            function drawGameOverScreen() {
+                 canvasCtx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+                 canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+                 canvasCtx.fillStyle = 'white';
+                 canvasCtx.textAlign = 'center';
+                 
+                 canvasCtx.font = '80px sans-serif';
+                 canvasCtx.fillText('GAME OVER', canvasElement.width / 2, canvasElement.height / 2 - 80);
+                 
+                 canvasCtx.font = '40px sans-serif';
+                 canvasCtx.fillText(`Final Score: ${score}`, canvasElement.width / 2, canvasElement.height / 2);
+
+                 const btnWidth = 200;
+                 const btnHeight = 60;
+                 const btnX = canvasElement.width / 2 - btnWidth / 2;
+                 const btnY = canvasElement.height / 2 + 50;
+                 restartButton = { x: btnX, y: btnY, width: btnWidth, height: btnHeight };
+
+                 canvasCtx.fillStyle = '#007BFF';
+                 canvasCtx.fillRect(restartButton.x, restartButton.y, restartButton.width, restartButton.height);
+
+                 canvasCtx.fillStyle = 'white';
+                 canvasCtx.font = '30px sans-serif';
+                 canvasCtx.fillText('Restart', canvasElement.width / 2, btnY + 40);
+            }
+
+            function onResults(results) {
+                updateGame(results);
+                draw(results);
+            }
+
+            const hands = new window.Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5, selfieMode: true });
+            hands.onResults(onResults);
+
+            const camera = new window.Camera(videoElement, {
+                onFrame: async () => await hands.send({image: videoElement}),
+                width: 1280,
+                height: 720
+            });
+            camera.start();
+
+            videoElement.addEventListener('playing', () => loadingMessage.style.display = 'none');
+            
+            // --- Event Listeners ---
+            window.addEventListener('resize', resizeCanvas);
+            canvasElement.addEventListener('click', (e) => {
+                if (!isGameOver) return;
+                const rect = canvasElement.getBoundingClientRect();
+                const mouseX = e.clientX - rect.left;
+                const mouseY = e.clientY - rect.top;
+
+                if (mouseX >= restartButton.x && mouseX <= restartButton.x + restartButton.width &&
+                    mouseY >= restartButton.y && mouseY <= restartButton.y + restartButton.height) {
+                    resetGame();
+                }
+            });
+
+            // --- Start ---
+            // Set initial canvas size first to avoid stretching
+            resizeCanvas();
+            // Then reset the game state
+            resetGame();
+
+        } catch (e) {
+            console.error(e);
+            loadingMessage.style.display = 'none';
+            debugConsole.style.color = 'red';
+            debugConsole.innerText = `FATAL ERROR: ${e.message}`;
+        }
+    </script>
+<script type="module" src="/index.tsx"></script>
+</body>
+</html>
